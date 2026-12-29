@@ -1669,27 +1669,19 @@ select[multiple] { height: auto; }
         return pts;
     }
 
-    // Média dos meses marcados que já terminaram (o mês em andamento puxaria o "dia 30" para baixo).
-    // Sem nenhum mês terminado, usa o que houver marcado.
-    function referenciaDosDias(dados, metrica) {
+    // Valores exatos de cada mês até o dia 10, até o dia 20 e no mês todo.
+    // No mês em andamento, um dia que ainda não chegou fica sem valor (null).
+    function marcasDoMes(d, metrica) {
         const hoje = new Date();
         const mesHoje = hoje.getFullYear() + '-' + String(hoje.getMonth() + 1).padStart(2, '0');
-        const encerrados = dados.filter(d => d.ym < mesHoje);
-        const base = encerrados.length ? encerrados : dados;
-        const linhas = [10, 20, 31].map(dia => ({
-            rotulo: 'dia ' + (dia === 31 ? 30 : dia),
-            valor: base.reduce((t, d) => t + acumuladoAteDia(d, metrica, dia), 0) / base.length
-        }));
-        return { linhas, meses: base.length, encerrados: encerrados.length };
+        const ultimoDia = d.logs.reduce((m, l) => Math.max(m, parseInt(String(l.data).slice(8, 10), 10) || 0), 0);
+        const diaAlcancado = d.ym === mesHoje ? Math.max(hoje.getDate(), ultimoDia) : d.ym > mesHoje ? ultimoDia : 31;
+        return [10, 20, 31].map(dia => (dia === 31 || diaAlcancado >= dia) ? acumuladoAteDia(d, metrica, dia) : null);
     }
 
-    function textoLegendaDias(dados, metrica) {
-        const r = referenciaDosDias(dados, metrica);
-        const origem = !r.encerrados ? 'no mês marcado'
-                     : r.meses === 1 ? 'no mês já encerrado que você marcou'
-                     : 'na média dos ' + r.meses + ' meses já encerrados que você marcou';
-        return 'Linhas claras: quanto havia até o dia 10, até o dia 20 e no fim do mês, ' + origem + '.';
-    }
+    const TEXTO_LEGENDA_DIAS = 'As linhas claras em cada mês marcam onde você estava no dia 10 e no dia 20; o topo da barra é o mês todo.';
+    const ALTURA_BARRAS = 220;
+    function alturaGraficoCom(dados) { return ALTURA_BARRAS + 24 + dados.length * 17; }
 
     // Desenha o gráfico num contexto qualquer (tela ou PDF) — o mesmo desenho
     // pros dois, só muda a paleta.
@@ -1697,34 +1689,34 @@ select[multiple] { height: auto; }
         ctx.clearRect(0, 0, wCss, hCss);
 
         const valores = dados.map(d => metrica === 'pontos' ? d.totalPontos : metrica === 'qtd' ? d.qtdServicos : d.valorEstimado);
-        const referencia = referenciaDosDias(dados, metrica).linhas.filter(l => l.valor > 0);
-        const max = Math.max(...valores, ...referencia.map(l => l.valor), 1);
+        const marcas = dados.map(d => marcasDoMes(d, metrica));
+        const max = Math.max(...valores, 1);
         const padding = 32;
-        const margemDir = 44;   // espaço dos nomes "dia 10", "dia 20", "dia 30"
+        const margemDir = 16;
+        const hTotal = hCss;
+        hCss = ALTURA_BARRAS;   // daqui para baixo vem a tabela
         const larguraUtil = wCss - padding - margemDir;
         const alturaUtil = hCss - padding * 2;
         const gap = larguraUtil / dados.length;
         const barW = Math.min(gap * 0.6, 50);
 
-        // primeiro as linhas dos dias, para ficarem ATRÁS das barras
         ctx.lineWidth = 1;
-        ctx.font = '10px sans-serif';
-        ctx.textAlign = 'left';
-        let rotuloAnterior = hCss;
-        referencia.forEach(l => {
-            const y = hCss - padding - (l.valor / max) * alturaUtil;
-            ctx.strokeStyle = cores.texto;
-            ctx.globalAlpha = 0.22;
-            ctx.setLineDash([5, 4]);
-            ctx.beginPath(); ctx.moveTo(padding, y); ctx.lineTo(wCss - margemDir + 4, y); ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.globalAlpha = 0.7;
-            const yRotulo = Math.min(y + 3, rotuloAnterior - 11);   // não deixa um nome em cima do outro
-            ctx.fillStyle = cores.texto;
-            ctx.fillText(l.rotulo, wCss - margemDir + 8, yRotulo);
-            rotuloAnterior = yRotulo;
-            ctx.globalAlpha = 1;
+        // linhas claras ATRÁS das barras, na altura exata de cada mês no dia 10 e no dia 20
+        ctx.strokeStyle = cores.texto;
+        ctx.globalAlpha = 0.3;
+        ctx.setLineDash([3, 3]);
+        marcas.forEach((m, i) => {
+            [m[0], m[1]].forEach(v => {
+                if (v === null || v <= 0) return;
+                const y = hCss - padding - (v / max) * alturaUtil;
+                ctx.beginPath();
+                ctx.moveTo(padding + i * gap + 2, y);
+                ctx.lineTo(padding + (i + 1) * gap - 2, y);
+                ctx.stroke();
+            });
         });
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
 
         ctx.strokeStyle = cores.eixo;
         ctx.beginPath();
@@ -1740,6 +1732,24 @@ select[multiple] { height: auto; }
             const y = hCss - padding - barH;
             ctx.fillStyle = cores.barra;
             ctx.fillRect(x, y, barW, barH);
+            // a mesma marca por cima da barra, clarinha, com o número do dia se couber
+            [[marcas[i][0], '10'], [marcas[i][1], '20']].forEach(([mv, dia], k) => {
+                if (mv === null || mv <= 0) return;
+                const yMarca = hCss - padding - (mv / max) * alturaUtil;
+                ctx.save();
+                ctx.globalAlpha = 0.75;
+                ctx.strokeStyle = '#ffffff';
+                ctx.fillStyle = '#ffffff';
+                ctx.beginPath(); ctx.moveTo(x, yMarca); ctx.lineTo(x + barW, yMarca); ctx.stroke();
+                const anterior = k === 1 && marcas[i][0] !== null ? (marcas[i][0] / max) * alturaUtil : 0;
+                const folga = (mv / max) * alturaUtil - anterior;
+                if (folga >= 10 && barW >= 18) {
+                    ctx.font = '8px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(dia, x + barW / 2, yMarca + 8);
+                }
+                ctx.restore();
+            });
             ctx.fillStyle = cores.texto;
             ctx.font = '10px sans-serif';
             ctx.textAlign = 'center';
@@ -1748,20 +1758,40 @@ select[multiple] { height: auto; }
             const rotuloMes = d.nome.split('/')[0].slice(0, 3) + '/' + d.nome.split('/')[1].slice(2);
             ctx.fillText(rotuloMes, x + barW / 2, hCss - padding + 14);
         });
+
+        // tabela com os números exatos
+        const fmt = v => v === null ? '—' : metrica === 'valor' ? 'R$' + v.toFixed(0) : v.toFixed(metrica === 'pontos' ? 1 : 0);
+        const colunas = [wCss * 0.52, wCss * 0.74, wCss - margemDir];
+        let yTab = ALTURA_BARRAS + 8;
+        ctx.fillStyle = cores.texto;
+        ctx.font = '10px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText('Mês', padding, yTab);
+        ctx.textAlign = 'right';
+        ['até dia 10', 'até dia 20', 'mês todo'].forEach((t, i) => ctx.fillText(t, colunas[i], yTab));
+        ctx.font = '11px sans-serif';
+        dados.forEach((d, i) => {
+            yTab += 17;
+            ctx.textAlign = 'left';
+            ctx.fillText(d.nome.split('/')[0].slice(0, 3) + '/' + d.nome.split('/')[1].slice(2), padding, yTab);
+            ctx.textAlign = 'right';
+            marcas[i].forEach((v, k) => ctx.fillText(fmt(v), colunas[k], yTab));
+        });
     }
 
     function desenharGrafico(dados, metrica) {
         const canvas = document.getElementById('canvasComparativo');
         const dpr = window.devicePixelRatio || 1;
         const wCss = canvas.clientWidth || 300;
-        const hCss = 220;
+        const hCss = alturaGraficoCom(dados);
+        canvas.style.height = hCss + 'px';
         canvas.width = wCss * dpr;
         canvas.height = hCss * dpr;
         const ctx = canvas.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         desenharGraficoEm(ctx, wCss, hCss, dados, metrica, coresGraficoTela());
         const legenda = document.getElementById('legendaLinhasDias');
-        legenda.textContent = textoLegendaDias(dados, metrica);
+        legenda.textContent = TEXTO_LEGENDA_DIAS;
         legenda.style.display = 'block';
     }
 
@@ -1908,7 +1938,10 @@ select[multiple] { height: auto; }
                     // a ponte nativa. JPEG comprimido também ajuda bastante
                     // (imagem de gráfico com anti-serrilhado não comprime
                     // bem em PNG sem perdas).
-                    const larguraEmbed = 800, alturaEmbed = 360;
+                    const hGraf = ultimoGrafico ? alturaGraficoCom(ultimoGrafico.dados) : ALTURA_BARRAS;
+                    const larguraEmbed = 1040, alturaEmbed = hGraf * 2;
+                    let alturaMm = 180 * hGraf / 520, larguraMm = 180;
+                    if (alturaMm > 250) { larguraMm = 180 * 250 / alturaMm; alturaMm = 250; }
                     const canvasEmbed = document.createElement('canvas');
                     canvasEmbed.width = larguraEmbed;
                     canvasEmbed.height = alturaEmbed;
@@ -1920,7 +1953,7 @@ select[multiple] { height: auto; }
                         // branco), mesmo com a tela num tema escuro. Redesenha o MESMO gráfico que
                         // está na tela, no mesmo tamanho dele, e reduz como sempre foi feito.
                         const dprPdf = window.devicePixelRatio || 1;
-                        const wPdf = canvas.clientWidth || 300, hPdf = 220;
+                        const wPdf = 520, hPdf = hGraf;
                         const canvasPdf = document.createElement('canvas');
                         canvasPdf.width = wPdf * dprPdf;
                         canvasPdf.height = hPdf * dprPdf;
@@ -1930,12 +1963,11 @@ select[multiple] { height: auto; }
                         ctxEmbed.drawImage(canvasPdf, 0, 0, larguraEmbed, alturaEmbed);
                     }
                     const imgData = canvasEmbed.toDataURL('image/jpeg', 0.75);
-                    doc.addImage(imgData, 'JPEG', 14, y, 180, 80);
-                    if (ultimoGrafico) {
-                        doc.setFontSize(9);
-                        doc.setTextColor(90, 90, 90);
-                        doc.text(textoLegendaDias(ultimoGrafico.dados, ultimoGrafico.metrica), 14, y + 84);
-                    }
+                    if (y + alturaMm > 280) { doc.addPage(); y = 15; }
+                    doc.addImage(imgData, 'JPEG', 14, y, larguraMm, alturaMm);
+                    doc.setFontSize(9);
+                    doc.setTextColor(90, 90, 90);
+                    doc.text(TEXTO_LEGENDA_DIAS, 14, y + alturaMm + 4);
                 } catch (e) { /* se falhar, segue sem o gráfico */ }
             }
 
