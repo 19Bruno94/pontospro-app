@@ -789,15 +789,9 @@ select[multiple] { height: auto; }
                     <option value="valor">Valor Estimado (R$)</option>
                 </select>
             </div>
-            <div class="form-group">
-                <label for="tipoGrafico">Ver como:</label>
-                <select id="tipoGrafico" onchange="if(ultimoGrafico) handleGerarGrafico()">
-                    <option value="dias">Dia a dia (linhas 10, 20, 30)</option>
-                    <option value="barras">Total por mês (barras)</option>
-                </select>
-            </div>
             <button type="button" onclick="handleGerarGrafico()">Gerar Gráfico Comparativo</button>
             <canvas id="canvasComparativo"></canvas>
+            <p id="legendaLinhasDias" style="display:none; font-size:0.78rem; color:var(--muted-strong); margin-top:6px;"></p>
         </div>
 
         <div class="card">
@@ -1645,10 +1639,9 @@ select[multiple] { height: auto; }
         if (!meses) return;
         const metrica = document.getElementById('metricaGrafico').value;
         const dados = dadosPorMes(meses);
-        const tipo = document.getElementById('tipoGrafico').value;
-        ultimoGrafico = { dados, metrica, tipo };
+        ultimoGrafico = { dados, metrica };
         graficoDesatualizado = false;
-        desenharGrafico(dados, metrica, tipo);
+        desenharGrafico(dados, metrica);
     }
 
     // Paleta do gráfico no PDF: fixa, de impressão (barras azuis em fundo branco),
@@ -1662,25 +1655,82 @@ select[multiple] { height: auto; }
         return CORES_GRAFICO_IMPRESSAO;
     }
 
+    // ---------- Linhas claras atrás das barras: onde a pessoa costuma estar no dia 10, 20 e no fim do mês ----------
+    function acumuladoAteDia(d, metrica, dia) {
+        let pts = 0, qtd = 0;
+        d.logs.forEach(log => {
+            if (parseInt(String(log.data).slice(8, 10), 10) > dia) return;
+            const atual = bancoDadosAtivos().find(b => b.nome === log.atividade);
+            pts += Number(atual ? atual.pontos : log.pontos) || 0;
+            qtd++;
+        });
+        if (metrica === 'qtd') return qtd;
+        if (metrica === 'valor') return pts * getValorPorPonto(pts) * d.premioIrr;
+        return pts;
+    }
+
+    // Média dos meses marcados que já terminaram (o mês em andamento puxaria o "dia 30" para baixo).
+    // Sem nenhum mês terminado, usa o que houver marcado.
+    function referenciaDosDias(dados, metrica) {
+        const hoje = new Date();
+        const mesHoje = hoje.getFullYear() + '-' + String(hoje.getMonth() + 1).padStart(2, '0');
+        const encerrados = dados.filter(d => d.ym < mesHoje);
+        const base = encerrados.length ? encerrados : dados;
+        const linhas = [10, 20, 31].map(dia => ({
+            rotulo: 'dia ' + (dia === 31 ? 30 : dia),
+            valor: base.reduce((t, d) => t + acumuladoAteDia(d, metrica, dia), 0) / base.length
+        }));
+        return { linhas, meses: base.length, encerrados: encerrados.length };
+    }
+
+    function textoLegendaDias(dados, metrica) {
+        const r = referenciaDosDias(dados, metrica);
+        const origem = !r.encerrados ? 'no mês marcado'
+                     : r.meses === 1 ? 'no mês já encerrado que você marcou'
+                     : 'na média dos ' + r.meses + ' meses já encerrados que você marcou';
+        return 'Linhas claras: quanto havia até o dia 10, até o dia 20 e no fim do mês, ' + origem + '.';
+    }
+
     // Desenha o gráfico num contexto qualquer (tela ou PDF) — o mesmo desenho
     // pros dois, só muda a paleta.
     function desenharGraficoEm(ctx, wCss, hCss, dados, metrica, cores) {
         ctx.clearRect(0, 0, wCss, hCss);
 
         const valores = dados.map(d => metrica === 'pontos' ? d.totalPontos : metrica === 'qtd' ? d.qtdServicos : d.valorEstimado);
-        const max = Math.max(...valores, 1);
+        const referencia = referenciaDosDias(dados, metrica).linhas.filter(l => l.valor > 0);
+        const max = Math.max(...valores, ...referencia.map(l => l.valor), 1);
         const padding = 32;
-        const larguraUtil = wCss - padding * 2;
+        const margemDir = 44;   // espaço dos nomes "dia 10", "dia 20", "dia 30"
+        const larguraUtil = wCss - padding - margemDir;
         const alturaUtil = hCss - padding * 2;
         const gap = larguraUtil / dados.length;
         const barW = Math.min(gap * 0.6, 50);
 
-        ctx.strokeStyle = cores.eixo;
+        // primeiro as linhas dos dias, para ficarem ATRÁS das barras
         ctx.lineWidth = 1;
+        ctx.font = '10px sans-serif';
+        ctx.textAlign = 'left';
+        let rotuloAnterior = hCss;
+        referencia.forEach(l => {
+            const y = hCss - padding - (l.valor / max) * alturaUtil;
+            ctx.strokeStyle = cores.texto;
+            ctx.globalAlpha = 0.22;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath(); ctx.moveTo(padding, y); ctx.lineTo(wCss - margemDir + 4, y); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.globalAlpha = 0.7;
+            const yRotulo = Math.min(y + 3, rotuloAnterior - 11);   // não deixa um nome em cima do outro
+            ctx.fillStyle = cores.texto;
+            ctx.fillText(l.rotulo, wCss - margemDir + 8, yRotulo);
+            rotuloAnterior = yRotulo;
+            ctx.globalAlpha = 1;
+        });
+
+        ctx.strokeStyle = cores.eixo;
         ctx.beginPath();
         ctx.moveTo(padding, padding);
         ctx.lineTo(padding, hCss - padding);
-        ctx.lineTo(wCss - padding, hCss - padding);
+        ctx.lineTo(wCss - margemDir + 4, hCss - padding);
         ctx.stroke();
 
         dados.forEach((d, i) => {
@@ -1700,141 +1750,19 @@ select[multiple] { height: auto; }
         });
     }
 
-    // ---------- Gráfico dia a dia: acumulado do mês, com linhas nos dias 10, 20 e 30 ----------
-    const MAX_MESES_DIA_A_DIA = 6;
-    const CORES_SERIES_ANTIGAS = ['#e8590c', '#2f9e44', '#d6336c', '#1098ad', '#868e96'];
-
-    function alturaGraficoDias(dados) {
-        const n = Math.min(dados.length, MAX_MESES_DIA_A_DIA);
-        return 222 + n * 17 + (dados.length > MAX_MESES_DIA_A_DIA ? 16 : 0);
-    }
-
-    // Acumulado dia a dia de um mês. No mês atual a linha para em hoje (não finge que o mês acabou).
-    function serieAcumulada(d, metrica) {
-        const [ano, mes] = d.ym.split('-').map(Number);
-        const porDia = new Array(new Date(ano, mes, 0).getDate()).fill(0).map(() => ({ pts: 0, qtd: 0 }));
-        let ultimoDiaLancado = 0;
-        d.logs.forEach(log => {
-            const dia = parseInt(String(log.data).slice(8, 10), 10);
-            if (!(dia >= 1 && dia <= porDia.length)) return;
-            const atual = bancoDadosAtivos().find(b => b.nome === log.atividade);
-            porDia[dia - 1].pts += Number(atual ? atual.pontos : log.pontos) || 0;
-            porDia[dia - 1].qtd += 1;
-            ultimoDiaLancado = Math.max(ultimoDiaLancado, dia);
-        });
-        const hoje = new Date();
-        const mesHoje = hoje.getFullYear() + '-' + String(hoje.getMonth() + 1).padStart(2, '0');
-        let fim = porDia.length;
-        if (d.ym === mesHoje) fim = Math.max(hoje.getDate(), ultimoDiaLancado);
-        else if (d.ym > mesHoje) fim = ultimoDiaLancado;
-        let pts = 0, qtd = 0;
-        const valores = porDia.slice(0, fim).map(x => {
-            pts += x.pts; qtd += x.qtd;
-            if (metrica === 'qtd') return qtd;
-            if (metrica === 'valor') return pts * getValorPorPonto(pts) * d.premioIrr;
-            return pts;
-        });
-        return { valores, diasNoMes: porDia.length };
-    }
-
-    function desenharGraficoDiasEm(ctx, wCss, hCss, dados, metrica, cores) {
-        ctx.clearRect(0, 0, wCss, hCss);
-        const meses = dados.slice(-MAX_MESES_DIA_A_DIA);   // os mais recentes
-        const series = meses.map((d, i) => Object.assign(serieAcumulada(d, metrica), {
-            rotulo: d.nome.split('/')[0].slice(0, 3) + '/' + d.nome.split('/')[1].slice(2),
-            cor: i === meses.length - 1 ? cores.barra : CORES_SERIES_ANTIGAS[meses.length - 2 - i],
-            atual: i === meses.length - 1
-        }));
-        const fmt = v => metrica === 'valor' ? 'R$' + v.toFixed(0) : v.toFixed(metrica === 'pontos' ? 1 : 0);
-        const maior = Math.max(1, ...series.map(s => Math.max(0, ...s.valores)));
-        // degraus "redondos" para as linhas horizontais
-        const bruto = maior / 4;
-        const base = Math.pow(10, Math.floor(Math.log10(bruto)));
-        let passo = base * [1, 2, 2.5, 5, 10].find(m => m * base >= bruto);
-        if (metrica === 'qtd') passo = Math.max(1, Math.ceil(passo));
-        const topo = Math.ceil(maior / passo) * passo;
-
-        const esq = 42, dir = 14, cima = 10, altura = 170;
-        const largura = wCss - esq - dir, chao = cima + altura;
-        const X = dia => esq + (dia - 1) / 30 * largura;
-        const Y = v => chao - v / topo * altura;
-        const linha = (x1, y1, x2, y2) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); };
-
-        ctx.font = '10px sans-serif';
-        ctx.fillStyle = cores.texto;
-        ctx.strokeStyle = cores.eixo;
-        ctx.lineWidth = 1;
-        for (let v = 0; v <= topo + passo / 2; v += passo) {
-            linha(esq, Y(v), wCss - dir, Y(v));
-            ctx.textAlign = 'right';
-            ctx.fillText(metrica === 'valor' ? 'R$' + Math.round(v) : String(Math.round(v * 10) / 10), esq - 5, Y(v) + 3);
-        }
-        ctx.textAlign = 'center';
-        ctx.fillText('dia 1', X(1) + 4, chao + 14);
-        [10, 20, 30].forEach(dia => {
-            ctx.setLineDash([4, 3]);
-            ctx.strokeStyle = cores.texto;
-            ctx.globalAlpha = 0.45;
-            linha(X(dia), cima, X(dia), chao);
-            ctx.setLineDash([]);
-            ctx.globalAlpha = 1;
-            ctx.fillText('dia ' + dia, X(dia), chao + 14);
-        });
-
-        series.forEach(s => {
-            if (!s.valores.length) return;
-            ctx.strokeStyle = s.cor;
-            ctx.fillStyle = s.cor;
-            ctx.lineWidth = s.atual ? 3 : 1.6;
-            ctx.lineJoin = 'round';
-            ctx.beginPath();
-            s.valores.forEach((v, i) => i ? ctx.lineTo(X(i + 1), Y(v)) : ctx.moveTo(X(1), Y(v)));
-            ctx.stroke();
-            ctx.beginPath();
-            ctx.arc(X(s.valores.length), Y(s.valores[s.valores.length - 1]), s.atual ? 3.5 : 2.5, 0, Math.PI * 2);
-            ctx.fill();
-        });
-        ctx.lineWidth = 1;
-
-        // tabela embaixo: quanto havia no dia 10, no dia 20 e no fim
-        const colunas = [wCss - dir - 2 * (largura / 4), wCss - dir - largura / 4, wCss - dir];
-        let y = chao + 34;
-        ctx.fillStyle = cores.texto;
-        ctx.textAlign = 'left';
-        ctx.fillText('Mês', esq - 24, y);
-        ctx.textAlign = 'right';
-        ['até dia 10', 'até dia 20', 'total'].forEach((t, i) => ctx.fillText(t, colunas[i], y));
-        series.slice().reverse().forEach(s => {
-            y += 17;
-            ctx.fillStyle = s.cor;
-            ctx.fillRect(esq - 36, y - 6, 9, 4);
-            ctx.fillStyle = cores.texto;
-            ctx.font = (s.atual ? 'bold ' : '') + '11px sans-serif';
-            ctx.textAlign = 'left';
-            ctx.fillText(s.rotulo, esq - 24, y);
-            ctx.textAlign = 'right';
-            const n = s.valores.length;
-            [n >= 10 ? fmt(s.valores[9]) : '—', n >= 20 ? fmt(s.valores[19]) : '—', n ? fmt(s.valores[n - 1]) : '—']
-                .forEach((t, i) => ctx.fillText(t, colunas[i], y));
-        });
-        if (dados.length > MAX_MESES_DIA_A_DIA) {
-            ctx.font = '10px sans-serif';
-            ctx.textAlign = 'left';
-            ctx.fillText('Mostrando os ' + MAX_MESES_DIA_A_DIA + ' meses mais recentes marcados.', esq - 36, y + 16);
-        }
-    }
-
-    function desenharGrafico(dados, metrica, tipo) {
+    function desenharGrafico(dados, metrica) {
         const canvas = document.getElementById('canvasComparativo');
         const dpr = window.devicePixelRatio || 1;
         const wCss = canvas.clientWidth || 300;
-        const hCss = tipo === 'dias' ? alturaGraficoDias(dados) : 220;
-        canvas.style.height = hCss + 'px';
+        const hCss = 220;
         canvas.width = wCss * dpr;
         canvas.height = hCss * dpr;
         const ctx = canvas.getContext('2d');
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        (tipo === 'dias' ? desenharGraficoDiasEm : desenharGraficoEm)(ctx, wCss, hCss, dados, metrica, coresGraficoTela());
+        desenharGraficoEm(ctx, wCss, hCss, dados, metrica, coresGraficoTela());
+        const legenda = document.getElementById('legendaLinhasDias');
+        legenda.textContent = textoLegendaDias(dados, metrica);
+        legenda.style.display = 'block';
     }
 
     // O que está desenhado na tela agora. Serve pra (1) redesenhar com as cores
@@ -1848,7 +1776,7 @@ select[multiple] { height: auto; }
         if (!canvas) return;
         if (canvas.clientWidth > 0) {
             graficoDesatualizado = false;
-            desenharGrafico(ultimoGrafico.dados, ultimoGrafico.metrica, ultimoGrafico.tipo);
+            desenharGrafico(ultimoGrafico.dados, ultimoGrafico.metrica);
         } else {
             graficoDesatualizado = true;   // aba escondida: redesenha quando ela abrir
         }
@@ -1980,11 +1908,7 @@ select[multiple] { height: auto; }
                     // a ponte nativa. JPEG comprimido também ajuda bastante
                     // (imagem de gráfico com anti-serrilhado não comprime
                     // bem em PNG sem perdas).
-                    // o gráfico dia a dia tem tabela embaixo: desenha numa largura fixa e mantém a proporção
-                    const emDias = !!ultimoGrafico && ultimoGrafico.tipo === 'dias';
-                    const hDias = emDias ? alturaGraficoDias(ultimoGrafico.dados) : 0;
-                    const larguraEmbed = emDias ? 1040 : 800, alturaEmbed = emDias ? hDias * 2 : 360;
-                    const alturaMm = emDias ? 180 * hDias / 520 : 80;
+                    const larguraEmbed = 800, alturaEmbed = 360;
                     const canvasEmbed = document.createElement('canvas');
                     canvasEmbed.width = larguraEmbed;
                     canvasEmbed.height = alturaEmbed;
@@ -1996,18 +1920,22 @@ select[multiple] { height: auto; }
                         // branco), mesmo com a tela num tema escuro. Redesenha o MESMO gráfico que
                         // está na tela, no mesmo tamanho dele, e reduz como sempre foi feito.
                         const dprPdf = window.devicePixelRatio || 1;
-                        const wPdf = emDias ? 520 : (canvas.clientWidth || 300), hPdf = emDias ? hDias : 220;
+                        const wPdf = canvas.clientWidth || 300, hPdf = 220;
                         const canvasPdf = document.createElement('canvas');
                         canvasPdf.width = wPdf * dprPdf;
                         canvasPdf.height = hPdf * dprPdf;
                         const ctxPdf = canvasPdf.getContext('2d');
                         ctxPdf.setTransform(dprPdf, 0, 0, dprPdf, 0, 0);
-                        (emDias ? desenharGraficoDiasEm : desenharGraficoEm)(ctxPdf, wPdf, hPdf, ultimoGrafico.dados, ultimoGrafico.metrica, CORES_GRAFICO_IMPRESSAO);
+                        desenharGraficoEm(ctxPdf, wPdf, hPdf, ultimoGrafico.dados, ultimoGrafico.metrica, CORES_GRAFICO_IMPRESSAO);
                         ctxEmbed.drawImage(canvasPdf, 0, 0, larguraEmbed, alturaEmbed);
                     }
                     const imgData = canvasEmbed.toDataURL('image/jpeg', 0.75);
-                    if (y + alturaMm > 285) { doc.addPage(); y = 15; }
-                    doc.addImage(imgData, 'JPEG', 14, y, 180, alturaMm);
+                    doc.addImage(imgData, 'JPEG', 14, y, 180, 80);
+                    if (ultimoGrafico) {
+                        doc.setFontSize(9);
+                        doc.setTextColor(90, 90, 90);
+                        doc.text(textoLegendaDias(ultimoGrafico.dados, ultimoGrafico.metrica), 14, y + 84);
+                    }
                 } catch (e) { /* se falhar, segue sem o gráfico */ }
             }
 
